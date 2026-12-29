@@ -1,12 +1,12 @@
 # VentureLens · 初创企业经营潜力评估
 
-使用 SEC Regulation Crowdfunding 年度申报的真实公开财务数据，研究年轻企业的经营情况。网站提供“看企业”和“看模型效果”两个入口：先读懂一家企业的营收与赚亏，再看多元线性回归和逻辑回归的实际表现。
+使用 SEC Regulation Crowdfunding 公开年报，研究年轻企业的经营变化。四个入口连起数据清洗、企业画像、三维统计建模与时间验证。应用直接读取冻结的本地数据和模型参数，打开页面无需重新训练。可先看 [10 分钟答辩流程与实机截图](docs/interface_direction.md)。
 
 **不预测倒闭、估值或融资成功，不输出投资评级。** 众筹申报企业不代表所有初创公司；申报终止与没有后续披露不等于失败。
 
 ## 启动页面
 
-启动 Docker Desktop，使用 Linux 容器。在仓库根目录执行：
+使用已启动的 Linux Docker 引擎和 Compose v2。在仓库根目录执行
 
 ```powershell
 docker compose up --build -d --wait
@@ -20,6 +20,17 @@ docker compose logs -f web   # 查看运行日志
 docker compose stop         # 停止页面
 docker compose up -d --wait  # 再次启动
 ```
+
+本轮在 WSL Ubuntu 24.04 的 Docker Engine 上将端口设为 [8517](http://127.0.0.1:8517)。在 Windows PowerShell 的仓库根目录可用以下命令复现。首行只在 WSL 重启后引擎未运行且未启用 systemd 时需要。
+
+```powershell
+wsl.exe -d Ubuntu -u root -- sh -c 'docker info >/dev/null 2>&1 || (cd / && nohup dockerd >/var/log/venturelens-docker.log 2>&1 </dev/null &)'
+wsl.exe -d Ubuntu -u root -- docker info
+wsl.exe -d Ubuntu -u root -- env VENTURELENS_PORT=8517 docker compose up --build -d --wait
+wsl.exe -d Ubuntu -u root -- docker compose ps
+```
+
+停止本次容器可执行 `wsl.exe -d Ubuntu -u root -- docker compose stop`。如果使用默认 8501 端口的 Docker Desktop，直接按前面的通用命令操作。
 
 容器以普通用户运行，根文件系统只读，临时文件写入 `/tmp`。宿主机端口绑定本机回环地址。`.env`、下载缓存、Git目录和宿主虚拟环境均排除在构建上下文之外。
 
@@ -36,6 +47,7 @@ uv run --frozen streamlit run code/app.py
 
 ```powershell
 uv run --frozen python code/venturelens_cli.py all --offline --from-source
+uv run --frozen python code/rolling_validation.py
 uv run --frozen pytest code/tests -q
 uv run --frozen python code/venturelens_cli.py verify
 uv run --frozen --extra pdf python code/venturelens_cli.py report
@@ -93,26 +105,28 @@ uv run --frozen python code/venturelens_cli.py all --offline --from-source
 - 所有预处理仅用训练集。完整案例、训练中位数插补与缺失指示、训练1%/99%缩尾、年龄窗口和新企业留出敏感性分别报告。测试目标及误差不缩尾。无法完成的分析明确标记。
 - 直接expm1反变换是条件几何尺度，不是美元条件均值。OR是优势比，不是概率倍数；相关不代表因果。
 
-详细定义见 [方法](docs/methodology.md)、[数据审计](docs/data_audit.md)、[限制](docs/limitations.md)、[实际报告](docs/report.md)。真实N和结果以生成的报告/CSV为准，本README不手工填写模型性能。
+详细定义见 [方法](docs/methodology.md)、[数据审计](docs/data_audit.md)、[限制](docs/limitations.md)、[实际报告](docs/report.md)。数据更新后以重新生成的 CSV 为准。
 
-## 页面
+## 四个入口
 
-1. 看企业：选择名称/CIK和财年，展示一段经营概况、年营收/净利润/营收同比/总资产四项指标，以及一张收入与利润趋势图。点击“查看模型对下一财年的估计”才出现营收估计和盈利概率。企业或财年切换后，按新选择重新请求估计；保留原始年报和财务CSV入口。
-2. 看模型效果：切换多元线性回归或逻辑回归，每次展示一张对照图。营收看测试集美元平均误差；盈利看测试集中正确识别、漏判和误判的记录数，并与沿用本期盈利状态比较。下载“模型详细说明”查看完整数据处理、训练划分、技术指标、系数、诊断及精简前后对照。
+1. **数据探索** 提供样本漏斗、异常原值、版本和字段质量。选定财年、年龄、规模和盈亏后，切换经营、成长、财务结构或自定义点云。分布和相关性采用同一筛选，支持查看成对 N。
+2. **企业研究** 默认展示 GoSun Inc.。按名称或 CIK 选企业，按期末选年报，查看经营轨迹、同年可比位置和首次披露时的模型估计。保留原始年报链接、企业 CSV 和后续观测。
+3. **统计建模** 展示训练集特征、OLS 与 L2 Logistic 条件曲面。可切换样本和盈利条件，打开残差、决策边界或二维投影。实验室按首次申报加载营收、资产和净利润，情景只保存在当前会话。
+4. **模型评估** 提供同样本基准、误差空间、校准与残差诊断、参数和区间、五项输入与三项输入对照，以及[额外滚动验证](docs/rolling_validation.md)。
 
-模型页突出“测试集结果”：列出当前任务的训练/验证/测试记录数及用途、测试集输入年报的披露日期。误差和盈利判断均来自留出的测试记录；每条记录为一个企业财年，训练与测试中相同企业采用不同年度。企业页先展示年报实际数据，点击按钮后才显示明确标注的模型估计。
+三维图使用原生 WebGL，使用支持 WebGL 的浏览器。拖动旋转，滚轮缩放，悬停查看原始值，右上角工具栏支持重置相机和全屏。页面参数只影响展示。重算额外验证时单独运行 `uv run --frozen python code/rolling_validation.py`。重新准备数据和训练会更新正式产物，日常演示只需启动 Streamlit。
 
-主界面突出四项容易理解的经营指标。财务安全、效率、可比分析、市场全景和数据质量继续在分析产物及报告中复算；15项指标定义见 `data/data_dictionary.csv`。核心数据缺失或迟报时显示具体资料状态。更新设计见 [界面调整](docs/interface_direction.md)。
+## 冻结快照的主要结果
 
-UI只读本地产物；刷新页面不下载、不训练。CSV下载反映当前表格，所有金额为名义USD。
+截至 2026-12-02，31 季度共有 32,567 条申报，形成 4,971 个公司财年。初创范围含 2,568 家企业、4,350 个公司财年。有 1,375 条前瞻配对，时间剔除 499 条，按任务再排除不完整记录。
+
+两个任务各测试 226 条，来自 219 家企业。OLS 的 log R² 为 0.7645，持平基准为 0.7305。模型美元 MAE 为 1,386,326，高于持平的 1,105,878。L2 的 ROC-AUC 为 0.6596，Brier 为 0.1056，常数概率基准 Brier 为 0.1187。阈值 0.20 时，模型与沿用盈利状态的混淆计数相同。精简对照单独使用 220 条共同记录。详见 [主指标](artifacts/model_metrics.csv) 和 [精简对照](artifacts/model_simplification_comparison.csv)。
 
 ## 目录与交付
 
 `code/`为源码及离线测试；`data/source/`保留原字段与accession溯源，`data/processed/`为面板和最小模型样本；`artifacts/`存审计、划分、指标、参数JSON及图表数据；`docs/`存方法、限制、执行记录、报告和演示脚本。
 
-课程要求公开GitHub/Gitee由用户负责；本项目维护本地Git。20页未来风格答辩稿见 [PPTX](deliverables/VentureLens_Defense_20slides.pptx)，配套 [PDF](deliverables/VentureLens_Defense_20slides.pdf) 可直接预览。两位成员的姓名、学号、分工和公开仓库链接保留可编辑占位。
-
-项目短片为 [2分30秒配乐字幕视频](deliverables/VentureLens_Project_Video.mp4)，1080p、30fps，无配音与人物出镜；包含灵感、数据、清洗探索、模型、测试评估、优化和网页应用。字幕另存 [SRT](deliverables/VentureLens_Project_Video.srt)。相关技能已下载至项目根目录，来源、重建命令与检查记录见 [媒体交付说明](deliverables/README.md)。
+课程要求的 GitHub/Gitee 发布由项目成员负责。已有答辩材料和视频素材见 [deliverables](deliverables/)，本轮未修改这些文件。旧媒体里的界面可能与当前网站不同。
 
 正式报告为 `docs/report.pdf`，可通过report命令从当前正文和真实统计结果重新生成；逐页渲染检查记录见progress。
 

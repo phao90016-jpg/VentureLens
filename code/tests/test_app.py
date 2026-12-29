@@ -1,4 +1,4 @@
-"""真实冻结数据上的简化导航、信息量与估计时点检查。"""
+"""真实冻结数据上的四页导航、信息量与估计时点检查。"""
 from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -6,24 +6,26 @@ from venturelens.storage import read_csv, read_json
 from venturelens.presentation import classification_counts
 
 ROOT=Path(__file__).resolve().parents[2]
-PAGES=['看企业','看模型效果']
+PAGES=['数据探索','企业研究','统计建模','模型评估']
 
 
-def open_app():
-    return AppTest.from_file(str(ROOT/'code'/'app.py'),default_timeout=45).run()
+def open_app(page='企业研究'):
+    app=AppTest.from_file(str(ROOT/'code'/'app.py'),default_timeout=45).run()
+    if page!='数据探索' and app.sidebar.radio:
+        app.sidebar.radio[0].set_value(page).run()
+    return app
 
 
 @pytest.mark.parametrize('page',PAGES)
-def test_two_pages_start_with_one_chart_and_no_raw_tables(page):
-    app=open_app();app.sidebar.radio[0].set_value(page).run()
+def test_four_pages_start(page):
+    app=open_app(page)
     assert not app.exception,[str(e) for e in app.exception]
-    assert len(app.dataframe)==0 and len(app.get('json'))==0
-    assert len(app.get('plotly_chart'))==1
+    assert len(app.get('plotly_chart'))>=1
     assert app.sidebar.radio[0].options==PAGES
-    assert len(app.expander)==0 and len(app.slider)==0
+    assert app.title[0].value==page
 
 
-def test_default_is_one_company_with_four_metrics_and_estimate_on_request():
+def test_company_default_is_one_company_with_four_metrics_and_estimate_on_request():
     app=open_app()
     assert [m.label for m in app.metric]==['年营收','净利润','营收同比','总资产']
     assert not any('估计依据' in c.value for c in app.caption)
@@ -63,7 +65,7 @@ def test_blocked_model_shows_preparation_status(monkeypatch,tmp_path):
     from fixtures.builders import blocked_model_card
     write_json(tmp_path/'model_card.json',blocked_model_card())
     monkeypatch.setattr('venturelens.config.ARTIFACTS',tmp_path)
-    app=open_app();app.sidebar.radio[0].set_value('看模型效果').run()
+    app=open_app();app.sidebar.radio[0].set_value('模型评估').run()
     assert not app.exception and any('准备中' in x.value for x in app.info)
 
 
@@ -74,9 +76,9 @@ def test_customer_facing_copy_has_no_defensive_contrasts():
 
 
 def test_classification_counts_agree_with_saved_predictions():
-    app=open_app();app.sidebar.radio[0].set_value('看模型效果').run()
-    app.radio(key='model_task').set_value('盈利判断').run()
-    assert not app.exception and len(app.get('plotly_chart'))==1
+    app=open_app();app.sidebar.radio[0].set_value('模型评估').run()
+    app.segmented_control(key='model_task').set_value('盈利判断').run()
+    assert not app.exception and len(app.get('plotly_chart'))==2
     d=read_csv(ROOT/'artifacts/classification_predictions.csv')
     threshold=read_json(ROOT/'artifacts/classification_diagnostics.json')['threshold']
     counts=classification_counts(d.profitable_target,d.model_prediction,threshold)
@@ -84,7 +86,7 @@ def test_classification_counts_agree_with_saved_predictions():
     assert f'正确识别了 {counts["identified"]} 条' in text
     assert f'另有 {counts["false_positive"]} 条' in text
     assert f'测试集结果：{len(d)} 条记录' in text
-    assert any('模型在测试集上的表现'==item.value for item in app.title)
+    assert any('模型评估'==item.value for item in app.title)
     assert len(app.slider)==0
 
 
@@ -93,7 +95,7 @@ def test_missing_test_predictions_has_a_status(monkeypatch,tmp_path):
     model_view_artifacts(tmp_path)
     (tmp_path/'regression_predictions.csv').unlink()
     monkeypatch.setattr('venturelens.config.ARTIFACTS',tmp_path)
-    app=open_app();app.sidebar.radio[0].set_value('看模型效果').run()
+    app=open_app();app.sidebar.radio[0].set_value('模型评估').run()
     assert not app.exception and any('测试记录暂缺' in c.value for c in app.info)
 
 
@@ -102,8 +104,8 @@ def test_missing_frozen_threshold_does_not_substitute_another_threshold(monkeypa
     model_view_artifacts(tmp_path)
     (tmp_path/'classification_diagnostics.json').unlink()
     monkeypatch.setattr('venturelens.config.ARTIFACTS',tmp_path)
-    app=open_app();app.sidebar.radio[0].set_value('看模型效果').run()
-    app.radio(key='model_task').set_value('盈利判断').run()
+    app=open_app();app.sidebar.radio[0].set_value('模型评估').run()
+    app.segmented_control(key='model_task').set_value('盈利判断').run()
     assert not app.exception and any('判断分界资料暂缺' in c.value for c in app.info)
     assert len(app.get('plotly_chart'))==0
 
@@ -123,6 +125,57 @@ def test_retrospective_mode_uses_history_wording(monkeypatch,tmp_path):
     monkeypatch.setattr('venturelens.config.ARTIFACTS',tmp_path)
     app=open_app()
     assert app.button(key='show_estimate').label=='查看本期历史估计'
-    app.sidebar.radio[0].set_value('看模型效果').run()
+    app.sidebar.radio[0].set_value('模型评估').run()
     assert not app.exception and any('历史关联分析' in c.value for c in app.info)
     assert not any('下一财年' in c.value for c in app.markdown)
+
+
+@pytest.mark.parametrize('page,key,sections',[
+ ('数据探索','explore',['清洗与质量','经营分布','相关性']),
+ ('企业研究','company_sub',['企业定位','经营轨迹']),
+ ('统计建模','model_page',['特征工程','Logistic 概率曲面','模型实验室']),
+ ('模型评估','eval_section',['模型诊断','参数解读','精简对照','滚动验证'])])
+def test_switch_views(page,key,sections):
+    app=open_app(page)
+    for section in sections:
+        app.segmented_control(key=key).set_value(section).run()
+        assert not app.exception and app.get('plotly_chart')
+    if page=='模型评估':
+        app.segmented_control(key='model_task').set_value('盈利判断').run()
+        for section in sections:
+            app.segmented_control(key=key).set_value(section).run()
+            assert not app.exception and app.get('plotly_chart')
+
+
+def test_filters_and_empty_cross_section():
+    app=open_app('数据探索')
+    app.selectbox(key='fy').set_value(2013).run()
+    next(w for w in app.selectbox if w.label=='净利润').set_value('盈利').run()
+    assert not app.exception and any('没有匹配' in e.value for e in app.info)
+    next(w for w in app.selectbox if w.label=='净利润').set_value('全部状态').run()
+    app.selectbox(key='fy').set_value(2024).run()
+    next(w for w in app.selectbox if w.label=='分析空间').set_value('自定义').run()
+    app.selectbox(key='axis_X').set_value('net_margin').run()
+    assert not app.exception and app.get('plotly_chart')
+    assert len({app.selectbox(key='axis_'+k).value for k in 'XYZ'})==3
+
+
+def test_lab_reset_threshold_and_saved_artifacts():
+    paths=list((ROOT/'artifacts').glob('*parameters.json'))+list((ROOT/'data/processed').glob('*.csv'))
+    before=[p.read_bytes() for p in paths]
+    app=open_app('统计建模')
+    app.toggle(key='resid').set_value(True).run()
+    app.selectbox(key='regression_split').set_value('测试集').run()
+    app.selectbox(key='regression_condition').set_value('本期盈利').run()
+    app.segmented_control(key='unit').set_value('美元尺度').run()
+    assert not app.exception
+    app.segmented_control(key='model_page').set_value('Logistic 概率曲面').run()
+    app.slider(key='demo_threshold').set_value(.99).run()
+    assert not app.exception and any('无交线' in i.value for i in app.info)
+    app.segmented_control(key='model_page').set_value('模型实验室').run()
+    initial=[m.value for m in app.metric]
+    app.number_input(key='scenario_rev').set_value(1000000000.).run()
+    assert app.warning and initial!=[m.value for m in app.metric]
+    next(w for w in app.button if '恢复企业' in w.label).click().run()
+    assert not app.exception and initial==[m.value for m in app.metric]
+    assert before==[p.read_bytes() for p in paths]

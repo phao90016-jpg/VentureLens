@@ -1,0 +1,15 @@
+baseline_year,task,estimator,metric,value,n,companies
+2024,regression,model,log_r2,0.6158255280676808,201,201
+2024,regression,model,usd_mae,1184058.5761420701,201,201
+2024,regression,baseline,log_r2,0.5388513861551204,201,201
+2024,regression,baseline,usd_mae,812277.8384577113,201,201
+2025,regression,model,log_r2,0.77021973942653,206,206
+2025,regression,model,usd_mae,1413047.8271501204,206,206
+2025,regression,baseline,log_r2,0.7476979398208307,206,206
+2025,regression,baseline,usd_mae,1099667.2421844655,206,206
+2025,classification,model,roc_auc,0.7188081936685288,206,206
+2025,classification,model,brier,0.09720731499487024,206,206
+2025,classification,baseline,roc_auc,0.5,206,206
+2025,classification,baseline,brier,0.11452690907085235,206,206
+2025,classification,current_state_rule,roc_auc,0.6785640388992344,206,206
+2025,classification,current_state_rule,brier,0.12135922330097088,206,206

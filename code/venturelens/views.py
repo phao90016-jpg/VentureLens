@@ -1,23 +1,15 @@
-"""先看一家企业，再看两个模型的实际表现。"""
+"""Company-level research and parameter explanations."""
 import pandas as pd
 import streamlit as st
-from .config import FREEZE_DATE
-from .storage import read_csv, read_json
+from .config import FREEZE_DATE, FORWARD_SPLIT
+from .storage import read_json
 from .models import predict_saved
 from .panel import forecast_eligibility
-from .presentation import money, percent, match_baselines, main_metrics, metric_value, company_summary, classification_counts
-from . import visuals as v
-
-
-def artifact_csv(folder, name):
-    path=folder/name
-    if not path.exists() or path.stat().st_size<5:return pd.DataFrame()
-    try:return read_csv(path)
-    except pd.errors.EmptyDataError:return pd.DataFrame()
-
-
-def plot(fig, key):
-    st.plotly_chart(fig,width='stretch',key=key,config={'displayModeBar':False,'scrollZoom':False})
+from .presentation import (money, percent, match_baselines, company_summary, cross_section,
+                           METRIC_LABELS, FEATURE_LABELS)
+from .theme import plot, table, choose, canvas, download
+from .eda import peer_pool,compare_company
+from . import charts_3d as c, visuals as v
 
 
 def render_company(panel, data_dir, artifacts):
@@ -45,9 +37,9 @@ def render_company(panel, data_dir, artifacts):
         st.session_state.pop('estimate_for',None)
         st.session_state['active_report']=context
     st.subheader(str(target['name']))
-    st.caption('以下为所选财年年报中已披露的实际数据。')
+    st.caption(f'CIK {cik}　·　期末 {period}　·　最新有效版 {target.form}　·　披露 {target.filing_date}　·　名义 USD')
     st.write(company_summary(target))
-    with st.container(key='company_metrics'):
+    with st.container(key='strip_company'):
         a,b,c,d=st.columns(4)
         with a:
             st.metric('年营收',money(target.revenue_usd));st.caption('这一年卖出了多少钱')
@@ -61,56 +53,82 @@ def render_company(panel, data_dir, artifacts):
             st.metric('营收同比',growth);st.caption('收入相比上一年的变化')
         with d:
             st.metric('总资产',money(target.assets_recent));st.caption('财年末拥有多少资产')
-    st.subheader('历年实际营收与净利润')
-    plot(v.company_history(history,'收入与利润'),'company_history')
-    valid=int(history[['revenue_usd','net_income_recent']].notna().all(axis=1).sum())
-    missing=1-valid/len(history)
-    lo=int(history.fiscal_year.min());hi=int(history.fiscal_year.max())
-    st.caption(f'{lo}–{hi} 财年，已披露 {len(history)} 期，其中 {valid} 期收入和利润齐全，暂缺 {missing:.0%}。金额为名义美元，来源 SEC。')
     retrospective=read_json(artifacts/'model_card.json',{}).get('mode')=='retrospective'
-    if st.button('查看本期历史估计' if retrospective else '查看模型对下一财年的估计',key='show_estimate'):
-        st.session_state['estimate_for']=(cik,str(period))
-    if st.session_state.get('estimate_for')==(cik,str(period)):
-        render_estimate(target,data_dir,artifacts)
-    st.write('')
+    with st.expander('财务明细与版本记录'):
+        details(target,artifacts)
+    page=choose('company_sub',['企业定位','经营轨迹','历史与估计'],default='历史与估计')
+    if page=='历史与估计':
+        historical(history,target,data_dir,artifacts,retrospective)
+    elif page=='企业定位':
+        position(panel,target)
+    else:
+        trajectory(history)
     a,b=st.columns(2)
-    a.link_button('阅读这份年报',target.filing_url)
-    b.download_button('下载企业财务记录',history.to_csv(index=False).encode('utf-8-sig'),
-                      file_name=f'company_{cik}.csv',mime='text/csv')
+    a.link_button('阅读这份年报 ↗',target.filing_url)
+    with b:
+        download(history,'company_'+cik,'下载企业财务记录')
 
 
-def render_estimate(target, data_dir, artifacts):
+def historical(history,target,data_dir,artifacts,retrospective):
+    cik,period=target.cik,target.period_end
+    left,right=st.columns([1.55,1])
+    with left:
+        group=choose('history_series',['收入与利润','现金与债务'])
+        plot(v.company_history(history,group),'company_history')
+        history=history.assign(total_debt=history.short_debt_recent+history.long_debt_recent)
+        fields=['revenue_usd','net_income_recent'] if group=='收入与利润' else ['cash_recent','total_debt']
+        valid=int(history[fields].notna().all(axis=1).sum())
+        missing=1-valid/len(history)
+        lo=int(history.fiscal_year.min());hi=int(history.fiscal_year.max())
+        st.caption(f'{lo}–{hi} 财年，已披露 {len(history)} 期，其中 {valid} 期两项数据齐全，暂缺 {missing:.0%}。金额为名义美元，来源 SEC。')
+    with right:
+        with st.container(border=True,key='estimate_panel'):
+            st.subheader('本期历史估计' if retrospective else '下一财年模型估计')
+            st.caption('用本期营收、总资产和是否盈利得到条件估计。')
+            if st.button('查看本期历史估计' if retrospective else '查看模型对下一财年的估计',key='show_estimate'):
+                st.session_state['estimate_for']=(cik,str(period))
+            if st.session_state.get('estimate_for')==(cik,str(period)):
+                render_estimate(target,data_dir,artifacts,compact=True)
+            else:
+                st.caption('点击按钮后显示估计结果；估计仅供条件参考。')
+
+
+def render_estimate(target, data_dir, artifacts, compact=False):
     card=read_json(artifacts/'model_card.json',{})
     if card.get('status')!='trained':
         st.info('模型资料准备中，可先查看已披露的经营情况。');return
     retrospective=card.get('mode')=='retrospective'
     path=data_dir/'processed'/'model_samples.csv' if retrospective else artifacts/'asof_features.csv'
     if not path.exists():st.info('这份年报的估计资料暂缺。');return
-    row=match_baselines(read_csv(path),pd.DataFrame([target]))
+    row=match_baselines(table(path),pd.DataFrame([target]))
     if row.empty:st.info('这份年报的估计资料暂缺。请选择其他财年。');return
     base=row.iloc[0]
     observation_path=data_dir/'processed'/'model_samples.csv'
     if not observation_path.exists():
         st.info('后续观察期资料暂缺，请重新运行 prepare 和 train 命令。');return
-    observed=read_csv(observation_path)
+    observed=table(observation_path)
     observed=observed[(observed.cik==target.cik)&(pd.to_datetime(observed.period_end)==pd.Timestamp(base.period_end))]
     label_period=observed.iloc[0].label_period if len(observed) else None
-    if not retrospective and not forecast_eligibility(base,label_period)[0]:
-        st.info('这份年报披露较晚，请选择更早披露的财年查看估计。');return
+    if not retrospective and (base.same_day_version_ambiguity or not forecast_eligibility(base,label_period)[0]):
+        st.info('披露较晚或同日版本时序不清，暂停估计。');return
     states={task:read_json(artifacts/f'{task}_parameters.json',{}) for task in ['regression','classification']}
     if not all(states.values()):
         st.info('模型参数资料暂缺，请重新运行 train 命令。');return
     required=list(dict.fromkeys(c for state in states.values() for c in state.get('features',[])))
-    if not required or pd.isna(base.company_age) or row[required].isna().any(axis=None):
+    if not required or pd.isna(base.company_age) or not 0<=base.company_age<=10 or row[required].isna().any(axis=None):
         st.info('估计需要营收、总资产和净利润齐全。当前年报有资料暂缺，请选择其他财年。');return
     title='模型估计：本报告财年的历史结果' if retrospective else '模型估计：下一财年的营收与盈利概率'
-    st.subheader(title)
+    if not compact:
+        st.subheader(title)
     st.caption(f'估计依据：财年截至 {str(base.period_end)[:10]}，首次披露于 {str(base.filing_date)[:10]}。')
+    if not retrospective and base.filing_date < FORWARD_SPLIT['test_start']:
+        st.caption('早于正式测试窗口。此处用冻结模型回看历史，可能涉及训练或验证记录。')
     if base.accession!=target.accession:
         st.caption('这份年报有修订。上方展示修订后的财务，估计采用首次披露的营收、资产和盈利状态。')
     if retrospective:st.caption('使用同一报告内的上一年财务，两期数据同时披露。')
+    labels=[('regression','估计营收'),('classification','盈利概率')] if compact else [('regression','模型估计的营收'),('classification','模型估计的盈利概率')]
     a,b=st.columns(2)
-    for task,column,label in [('regression',a,'模型估计的营收'),('classification',b,'模型估计的盈利概率')]:
+    for (task,label),column in zip(labels,[a,b]):
         state=states[task]
         if not state:continue
         value=float(predict_saved(row,state)[0])
@@ -125,68 +143,105 @@ def render_estimate(target, data_dir, artifacts):
         for c,(lo,hi) in state.get('ranges',{}).items():
             if base[c]<lo or base[c]>hi:outside.append(c)
     if outside:st.caption('这家企业的部分经营数值超出模型训练时见过的范围，估计的参考性较弱。')
-    st.caption('营收由对数模型换算为美元。“看模型效果”展示两个模型在测试集上的误差与判断结果。')
+    st.caption('营收为直接反变换的条件几何尺度估计，未给出个体预测区间。详见模型评估。')
 
 
-def render_models(artifacts):
-    card=read_json(artifacts/'model_card.json',{})
-    if card.get('status')!='trained':st.info('模型资料准备中。');return
-    retrospective=card.get('mode')=='retrospective'
-    if retrospective:st.info('当前为报告内两期财务的历史关联分析，企业页提供历史估计。')
-    choice=st.radio('选择模型',['营收估计','盈利判断'],horizontal=True,key='model_task',label_visibility='collapsed')
-    task='regression' if choice=='营收估计' else 'classification'
-    st.subheader('多元线性回归' if task=='regression' else '逻辑回归')
-    if retrospective:
-        description=('根据报告内上期营收、总资产和是否盈利，估计本期营收。' if task=='regression' else
-                     '根据报告内上期营收、总资产和是否盈利，解释本期盈利状态。')
-    else:
-        description=('根据本期营收、总资产和是否盈利，估计下一财年的营收。' if task=='regression' else
-                     '根据本期营收、总资产和是否盈利，判断下一财年能否盈利。')
-    st.write(description)
-    main=main_metrics(artifact_csv(artifacts,'model_metrics.csv'),task)
-    predictions=artifact_csv(artifacts,f'{task}_predictions.csv')
-    if main.empty or predictions.empty:
-        st.info('这个模型的测试记录暂缺，请重新运行 train 命令。');return
-    n=int(main.n.iloc[0]);companies=int(main.companies.iloc[0])
-    diagnostic=read_json(artifacts/f'{task}_diagnostics.json',{})
-    ranges=diagnostic.get('split_ranges',{})
-    train_n=ranges.get('train',{}).get('n','资料暂缺')
-    validation_n=ranges.get('validation',{}).get('n','资料暂缺')
-    st.markdown(f'**以下为测试集结果：{n} 条记录，来自 {companies} 家企业。**')
-    st.caption(f'训练集 {train_n} 条用于学习规律，验证集 {validation_n} 条用于检查效果和选择设置，测试集用于最终评估。按年报披露时间先后划分。')
-    test_range=ranges.get('test',{})
-    if test_range.get('baseline_min') and test_range.get('baseline_max'):
-        st.caption(f'测试集输入年报披露于 {str(test_range["baseline_min"])[:10]} 至 {str(test_range["baseline_max"])[:10]}。')
+
+def render_parameters(task, artifacts):
+    coefficients=table(artifacts/'model_coefficients.csv')
+    params=read_json(artifacts/f'{task}_parameters.json',{})
+    if coefficients.empty or not params:
+        st.info('参数资料暂缺。');return
+    coefficients=coefficients[(coefficients.task==task)&
+        coefficients.inference_reliable.astype(str).str.lower().eq('true')]
+    st.markdown('#### 参数解读')
     if task=='regression':
-        error=metric_value(main,'model','usd_mae');baseline=metric_value(main,'baseline','usd_mae')
-        st.metric('测试集平均营收误差',money(error))
-        st.caption('每条测试记录的预测营收与实际营收之差取绝对值后求平均，金额越小越好。')
-        st.write('简单对照：把本期营收作为下一财年的预测值。两种办法使用相同测试记录。' if not retrospective else
-                 '简单对照：把上期营收作为本期的估计值。两种办法使用相同测试记录。')
-        plot(v.simple_error_bars(error,baseline,retrospective),'model_error')
-        if error>baseline:st.write('在这个测试集上，简单对照的平均营收误差更小。')
-        elif error<baseline:st.write('在这个测试集上，模型的平均营收误差更小。')
-        else:st.write('在这个测试集上，两种办法的平均营收误差相同。')
-        st.caption('柱子越短，测试集上的平均误差越小。金额为美元。')
+        row=coefficients[coefficients.feature=='log_revenue']
+        scale=params.get('std',{}).get('log_revenue')
+        if len(row) and scale:
+            raw=float(row.coefficient.iloc[0])/scale
+            low=float(row.ci_lower.iloc[0])/scale
+            high=float(row.ci_upper.iloc[0])/scale
+            st.markdown(f'**本期营收**每增加 1 个 log 单位，后续年度 log(1+营收) 平均高 **{raw:.3f}**（95% CI {low:.3f}–{high:.3f}）。')
+        st.caption('连续输入按训练标准差标准化后拟合，这里换算回原始 log 单位；系数表示条件关联。')
+        uncertain=coefficients[(coefficients.ci_lower<=0)&(coefficients.ci_upper>=0)]
+        if len(uncertain):
+            st.caption('区间跨零的参数包括'+'、'.join(uncertain.feature.map(FEATURE_LABELS))+'，证据有限。')
     else:
-        threshold=diagnostic.get('threshold')
-        if not isinstance(threshold,(int,float)) or not 0<=threshold<=1:
-            st.info('盈利判断分界资料暂缺，请重新运行 train 命令。');return
-        if 'profitable_t' not in predictions or predictions.profitable_t.isna().any():
-            st.info('本期盈利状态资料暂缺，请重新运行 train 命令。');return
-        counts=classification_counts(predictions.profitable_target,predictions.model_prediction,threshold)
-        baseline_counts=classification_counts(predictions.profitable_target,predictions.profitable_t,.5)
-        st.write(f'测试集中，{counts["actual_profitable"]} 条记录实际盈利。模型正确识别了 {counts["identified"]} 条，漏判了 {counts["missed"]} 条。')
-        st.write(f'另有 {counts["false_positive"]} 条实际亏损或持平的记录，被模型误判为盈利。')
-        st.caption('简单对照：沿用输入年报中的盈利状态。两种办法使用相同测试记录。')
-        plot(v.simple_classification_bars(counts,baseline_counts,retrospective),'model_counts')
-        if counts==baseline_counts:st.write('在这个测试集上，两种办法的正确识别、漏判和误判记录数相同。')
-        st.caption('正确识别的盈利记录越多越好，漏判和误判记录越少越好。')
-        st.caption(f'模型把盈利概率达到 {threshold:.0%} 的记录判断为盈利；该分界在验证集上选定。')
-    st.caption('一条记录对应一家企业的一个财年。同一企业的不同年度分别计数。样本为成立0–10年的美国众筹企业，来源 SEC。')
-    overlap=diagnostic.get('train_test_overlapping_companies')
-    if overlap and not retrospective:
-        st.caption(f'训练集与测试集共有 {int(overlap)} 家企业，使用各自不同年度的记录；这里主要检验企业后续年度的表现。')
-    detail=artifacts/'model_details.md'
-    if detail.exists():
-        st.download_button('下载模型详细说明',detail.read_bytes(),file_name='model_details.md',mime='text/markdown')
+        row=coefficients[coefficients.feature=='profitable_t']
+        scale=params.get('std',{}).get('profitable_t')
+        if len(row) and scale:
+            odds=float(row.odds_ratio.iloc[0])**(1.0/scale)
+            low=float(row.or_lower.iloc[0])**(1.0/scale)
+            high=float(row.or_upper.iloc[0])**(1.0/scale)
+            st.markdown(f'**本期盈利状态 0→1**：后续年度盈利的条件优势比 OR **{odds:.2f}**（95% CI {low:.2f}–{high:.2f}）。')
+        st.caption('OR 表示优势比，和概率变化的含义不同；这里只解释条件关联。')
+        st.caption('营收与资产作为控制变量进入模型。')
+
+
+
+def details(target,folder):
+    fields=['net_margin','gross_margin','roa','cash_asset_ratio','debt_asset_ratio',
+            'cash_short_debt_cover','asset_turnover']
+    rows=[]
+    for k in fields:
+        desc=target.get(k+'_reason')
+        if k=='cash_short_debt_cover' and target.short_debt_recent==0:
+            desc='已披露无短债'
+        rows.append({'指标':METRIC_LABELS[k],'实际值':c.fmt(k,target[k]),'缺失说明':desc})
+    st.dataframe(pd.DataFrame(rows),hide_index=True,width='stretch')
+    st.caption(f'较上年营收变动 {money(target.revenue_change_usd)}。ROA 和周转率使用两期平均资产。债务仅含已披露的长短债。')
+    for k,txt in [('small_revenue_base','上期营收低于 1,000 USD，增速易受小基数影响。'),
+                  ('cash_exceeds_assets','现金高于总资产，原值需核实。'),
+                  ('zero_assets_positive_components','总资产为零但部分资产为正，原值需核实。')]:
+        if target[k]:
+            st.warning(txt)
+    versions=table(folder/'version_index.csv')
+    if len(versions):
+        group=versions[(versions.cik==target.cik)&(versions.period_end==target.period_end)]
+        st.caption(f'有效版本 {len(group)} 份。历史用最新整版，估计用首次有效披露。')
+        st.dataframe(group,hide_index=True)
+    issues=table(folder/'value_anomalies.csv')
+    if len(issues) and issues.accession.eq(target.accession).any():
+        st.dataframe(issues[issues.accession.eq(target.accession)],hide_index=True)
+
+
+def position(panel,target):
+    peers,rule=peer_pool(panel,target)
+    pool=choose('peer_scope',['可比企业','同年全样本'])
+    spatial=choose('peer_dim',['三维','二维投影'])=='三维'
+    others=peers if pool=='可比企业' else cross_section(panel[panel.cik!=target.cik],target.fiscal_year)
+    group=pd.concat([others,target.to_frame().T.infer_objects()],ignore_index=True)
+    valid,miss,_=c.displayed(group,c.STATUS)
+    if target.cik not in valid.cik.values:
+        st.info('目标企业的营收、总资产或净利润暂缺，无法定位。')
+    else:
+        canvas(c.cloud(valid,peers=True,opacity=.35,uniform=True,highlight=target.cik,spatial=spatial),'peer_map',spatial)
+        st.caption(f'橙色为目标企业。{pool}含目标共 {len(valid)} 家可定位，缺失 {miss/len(group):.1%}。坐标按有符号 log1p 压缩，刻度为美元。')
+    st.subheader('可比位置')
+    st.caption(f'{rule} · 排除自身后 {len(peers)} 家。规模按上期营收分组。按指标计算有效 N，少于 30 家隐藏百分位。现金和债务占比仅描述分布位置。')
+    out=compare_company(panel,target)
+    rows=[]
+    for r in out.itertuples():
+        rows.append({'指标':METRIC_LABELS[r.metric],'本企业':c.fmt(r.metric,r.company_value),
+                     'P25':c.fmt(r.metric,r.peer_p25),'中位数':c.fmt(r.metric,r.peer_median),
+                     'P75':c.fmt(r.metric,r.peer_p75),'有效 N':r.valid_n,
+                     '百分位':f'{r.percentile:.1f}%' if pd.notna(r.percentile) else '—'})
+    st.dataframe(pd.DataFrame(rows),hide_index=True,width='stretch')
+    download(out,'peer_comparison')
+
+
+def trajectory(history):
+    if len(history)<2:
+        st.info('仅有一期披露，尚无跨年轨迹。')
+        return
+    periods=history.period_end.tolist()
+    end=st.select_slider('观察至财年末',options=periods,value=periods[-1],key='through_'+history.cik.iloc[0])
+    spatial=choose('track_dim',['三维','二维投影'])=='三维'
+    d=history[history.period_end<=end]
+    valid,miss,_=c.displayed(d,c.STATUS)
+    if not len(valid):
+        st.info('该区间缺乏完整三维坐标。')
+        return
+    canvas(c.cloud(valid,trajectory=True,spatial=spatial),'trajectory',spatial)
+    st.caption(f'本企业全部年龄段，{len(valid)} 期可定位，缺失 {miss/len(d):.1%}。橙色是最后可定位财年，断线表示不连续。金额按有符号 log1p 压缩。')
